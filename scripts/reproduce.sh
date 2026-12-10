@@ -47,25 +47,67 @@ CURL=(curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 20)
 TMP_BODY="$(mktemp)"
 
 # ---------------------------------------------------------------------------
-# [P] 事前確認：攻撃を流す前に、教材の安全のための分離が効いている環境かを確かめる
+# [P] 事前確認：攻撃を流す前に、相手がこのフォルダの環境であることと、
+# 教材の安全のための分離が効いていることを確かめる
 # （main の api はリクエスト1つで任意のコマンドを実行できるため、分離が弱い環境では動かさない）
+# 起動前の確認は scripts/preflight.sh で行う。ここでは起動したあとの実際のコンテナとネットワークを見る
 # ---------------------------------------------------------------------------
-echo "=== [P] 事前確認（Docker Engine の版・公開ポート・api の分離・コンテナの鮮度） ==="
-# Docker Engine 28.0.0 以降であること（gateway_mode isolated が使え、127.0.0.1 バインドが他端末から届かない版）
-ENGINE="$(docker version -f '{{.Server.Version}}' 2>/dev/null)" || fail "Docker Engine に接続できません"
-ENGINE_MAJOR="${ENGINE%%.*}"
-case "$ENGINE_MAJOR" in
-  ''|*[!0-9]*) fail "Docker Engine の版を読み取れません（${ENGINE}）" ;;
-esac
-[ "$ENGINE_MAJOR" -ge 28 ] || fail "Docker Engine ${ENGINE} では動かせません（28.0.0 以降が必要です。README を確認してください）"
-echo "DOCKER_ENGINE:${ENGINE}"
+echo "=== [P] 事前確認（対象の識別・Docker Engine の版・公開ポート・api の分離・コンテナの鮮度） ==="
+PROJECT="$(docker compose config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name") or "")')" \
+  || fail "docker compose config を実行できません"
+[ -n "$PROJECT" ] || fail "Compose のプロジェクト名を読み取れません"
+echo "PROJECT:${PROJECT}"
 
 # このフォルダの Compose プロジェクトで4つのサービスが動いていること
 RUNNING="$(docker compose ps --status running --services)" || fail "docker compose ps を実行できません"
 for s in gateway api db collector; do
   printf '%s\n' "$RUNNING" | grep -qx "$s" \
-    || fail "サービス ${s} が動いていません。このフォルダで docker compose up -d --build を実行してください"
+    || fail "サービス ${s} が動いていません。このフォルダで ./scripts/preflight.sh のあと docker compose up -d --build を実行してください"
 done
+
+# 動いているコンテナが、このフォルダから、今の docker-compose.yml の設定で作られたものであること
+# （同じプロジェクト名の別の複製や、設定を変えたのに作り直していない古いコンテナを相手にしないため）
+HERE="$(pwd -P)"
+HASHES="$(docker compose config --hash '*' 2>/dev/null)" || fail "docker compose config --hash を実行できません"
+for s in gateway api db collector; do
+  CID="$(docker compose ps -q "$s")"
+  [ -n "$CID" ] || fail "サービス ${s} のコンテナが見つかりません"
+  WD="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$CID")"
+  WD_REAL="$( (cd "$WD" 2>/dev/null && pwd -P) || printf '%s' "$WD")"
+  [ "$WD_REAL" = "$HERE" ] \
+    || fail "サービス ${s} のコンテナは別のフォルダ（${WD}）から起動されています。そのフォルダで docker compose down -v を実行してから、このフォルダで起動し直してください"
+  HASH="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$CID")"
+  WANT="$(printf '%s\n' "$HASHES" | awk -v s="$s" '$1 == s { print $2 }')"
+  [ -n "$WANT" ] && [ "$HASH" = "$WANT" ] \
+    || fail "サービス ${s} のコンテナが docker-compose.yml の今の設定と違います（設定を変えたあと作り直していません）。docker compose down -v のあと起動し直してください"
+  # bind mount の元が、このフォルダの中のファイルであること
+  for src in $(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$CID"); do
+    SRC_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$src")"
+    case "$SRC_REAL" in
+      "$HERE"/*) ;;
+      *) fail "サービス ${s} がこのフォルダの外のファイル（${src}）をマウントしています" ;;
+    esac
+  done
+done
+echo "TARGET:${PROJECT} working_dir=${HERE} config_hash=match"
+
+# ここから先で分離が効いていないと分かったら、このフォルダの環境を止めてから終了する
+safety_fail() {
+  echo "ASSERTION FAILED: $*" >&2
+  echo "安全のため、このフォルダの Compose プロジェクト ${PROJECT} を停止します（docker compose stop）" >&2
+  docker compose stop >/dev/null 2>&1 \
+    || echo "停止できませんでした。docker compose -p ${PROJECT} down -v を実行してください" >&2
+  exit 1
+}
+
+# Docker Engine 28.0.0 以降であること（gateway_mode isolated が使え、127.0.0.1 バインドが他端末から届かない版）
+ENGINE="$(docker version -f '{{.Server.Version}}' 2>/dev/null)" || fail "Docker Engine に接続できません"
+ENGINE_MAJOR="${ENGINE%%.*}"
+case "$ENGINE_MAJOR" in
+  ''|*[!0-9]*) safety_fail "Docker Engine の版を読み取れません（${ENGINE}）" ;;
+esac
+[ "$ENGINE_MAJOR" -ge 28 ] || safety_fail "Docker Engine ${ENGINE} では動かせません（28.0.0 以降が必要です。README を確認してください）"
+echo "DOCKER_ENGINE:${ENGINE}"
 
 # 検査で使うポートが、このフォルダの Compose プロジェクトが 127.0.0.1 に公開しているポートであること
 # （別の複製やほかのサービスを相手に再現しないため）
@@ -83,7 +125,7 @@ for s in gateway api db collector; do
   for b in $BINDS; do
     case "$b" in
       127.0.0.1:*) ;;
-      *) fail "サービス ${s} が 127.0.0.1 以外（${b}）にポートを公開しています" ;;
+      *) safety_fail "サービス ${s} が 127.0.0.1 以外（${b}）にポートを公開しています" ;;
     esac
   done
   echo "PUBLISHED_PORTS:${s} ${BINDS:-none}"
@@ -93,14 +135,14 @@ done
 # （古い Engine などで gateway_mode isolated が効いていないと、api からホスト自身のサービスへ届く）
 API_CID="$(docker compose ps -q api)"
 API_NETS="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$API_CID")"
-[ -n "${API_NETS// /}" ] || fail "api のネットワークを調べられません"
+[ -n "${API_NETS// /}" ] || safety_fail "api のネットワークを調べられません"
 for net in $API_NETS; do
-  INTERNAL="$(docker network inspect -f '{{.Internal}}' "$net")"
-  GW="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$net")"
+  INTERNAL="$(docker network inspect -f '{{.Internal}}' "$net")" || safety_fail "ネットワーク ${net} を調べられません"
+  GW="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$net")" || safety_fail "ネットワーク ${net} を調べられません"
   GW="${GW// /}"
   echo "API_NETWORK:${net} internal=${INTERNAL} host_side_address=${GW:-none}"
-  [ "$INTERNAL" = "true" ] || fail "api が internal ではないネットワーク ${net} に参加しています（外向きの経路があるため再現を止めます）"
-  [ -z "$GW" ] || fail "ネットワーク ${net} がホスト側にアドレス（${GW}）を持っています（gateway_mode isolated が効いていないため再現を止めます）"
+  [ "$INTERNAL" = "true" ] || safety_fail "api が internal ではないネットワーク ${net} に参加しています（外向きの経路があるため再現を止めます）"
+  [ -z "$GW" ] || safety_fail "ネットワーク ${net} がホスト側にアドレス（${GW}）を持っています（gateway_mode isolated が効いていないため再現を止めます）"
 done
 
 # 動いているコンテナが、手元のファイルより後に作られていること
@@ -160,10 +202,11 @@ sys.exit(0 if isinstance(data, dict) and data.get(sys.argv[2]) == sys.argv[3] el
 PY
 }
 
-# $1=URL  $2=表示名。200 と、このラボの目印（lab）が返るまで最大30回（1秒おき）待つ
+# $1=URL  $2=表示名。200 と、このラボの目印（lab）が返るまで、およそ30秒待つ
+# （1回の確認は2秒まで、確認の間は1秒。30秒を過ぎたら次の確認はしない）
 wait_for_lab() {
-  local url="$1" name="$2" code i
-  for i in $(seq 1 30); do
+  local url="$1" name="$2" code deadline=$((SECONDS + 30))
+  while :; do
     # curl 自体が成功し（終了コード 0）、かつ HTTP 200 のときだけ中身を見る
     if code="$("${CURL[@]}" --max-time 2 -o "$TMP_BODY" -w '%{http_code}' "$url" 2>/dev/null)" && [ "$code" = "200" ]; then
       if json_field_is "$TMP_BODY" lab "$LAB_ID"; then
@@ -172,9 +215,10 @@ wait_for_lab() {
       echo "ERROR: ${url} はこのラボではない別のサービスが応答しています。ポートの指定を確かめてください" >&2
       exit 1
     fi
+    [ "$SECONDS" -lt "$deadline" ] || break
     sleep 1
   done
-  echo "ERROR: ${name} の準備ができませんでした（${url}）。docker compose ps と docker compose logs を確かめてください" >&2
+  echo "ERROR: ${name} の準備が30秒以内にできませんでした（${url}）。docker compose ps と docker compose logs を確かめてください" >&2
   exit 1
 }
 

@@ -70,46 +70,61 @@
 - **コマンド**：`bash`、`curl`、`python3`、`docker`（Compose v2）
 - **通信範囲**：演習リクエストの送信先は `127.0.0.1` とラボの中の `collector` だけです。イメージの取得とビルド（`pip install`）のときに外部ネットワークへの通信が発生します。
 - **ポート**：既定では `127.0.0.1:18100`（受付 `gateway`）と `127.0.0.1:18101`（`collector` の確認用）を使います。競合する場合は環境変数で変更できます（例：`LAB_API_PORT=28100 LAB_COLLECTOR_PORT=28101 docker compose up -d --build`）。スクリプト実行時も同じ環境変数を渡してください。
-- **Compose のプロジェクト名**：`jusnity-cmdi-lab-media-main` で固定しています。同じブランチを別のフォルダにも複製して同時に起動すると、同じプロジェクトとして扱われ、片方の `docker compose down -v` がもう片方のコンテナとボリュームも消します。同時に動かすのは1か所だけにしてください。
+- **Compose のプロジェクト名**：`jusnity-cmdi-lab-media-main` で固定しています。同じブランチを別のフォルダにも複製して同時に起動すると、同じプロジェクトとして扱われ、片方の `docker compose down -v` がもう片方のコンテナとボリュームも消します。同時に動かすのは1か所だけにしてください。`preflight.sh` は同じ名前の環境が別のフォルダにあれば起動前に止まり、`reproduce.sh` は動いているコンテナが別のフォルダから起動されたものなら攻撃を送らずに止まります。
 
 ## 演習の手順
 
 ### 1. 脆弱性のある構成を起動して攻撃を再現する
 
 ```bash
+./scripts/preflight.sh
 docker compose up -d --build
 ./scripts/reproduce.sh
 ```
 
-`reproduce.sh` は、攻撃を流す前に次の事前確認 `[P]` を行い、1つでも満たさなければ何も送らずに終了コード 1 で止まります。
+`preflight.sh` はコンテナを起動する**前**に次を確かめ、1つでも満たさなければ終了コード 1 で止まります（そのときは `docker compose up` を実行しないでください）。
 
 - Docker Engine が 28.0.0 以降であること
-- このフォルダの Compose プロジェクトで4つのサービスが動いていて、`LAB_API_PORT`/`LAB_COLLECTOR_PORT` がこのプロジェクトの公開ポートであり、どのコンテナも `127.0.0.1` 以外にポートを公開していないこと
+- `docker compose config` で展開した設定（環境変数や上書きファイルを反映したもの）で、公開ポートが `127.0.0.1` だけで `LAB_API_PORT`/`LAB_COLLECTOR_PORT` と一致し、`api` が `internal` かつ `gateway_mode` が `isolated`（IPv4/IPv6）のネットワークだけに参加し、`api` の `cap_drop` に `NET_RAW` があり、どのサービスにも `privileged`・`network_mode`・`cap_add` などの指定が無いこと
+- 同じプロジェクト名の環境が別のフォルダにないこと
+
+`reproduce.sh` は、攻撃を流す前に次の事前確認 `[P]` を行い、1つでも満たさなければ何も送らずに終了コード 1 で止まります。
+
+- このフォルダの Compose プロジェクトで4つのサービスが動いていて、どのコンテナもこのフォルダから、今の `docker-compose.yml` の設定で作られていること（Compose がコンテナに付ける作業フォルダのラベルと設定のハッシュ、マウント元のファイルの場所で確かめます）
+- Docker Engine が 28.0.0 以降であること
+- `LAB_API_PORT`/`LAB_COLLECTOR_PORT` がこのプロジェクトの公開ポートであり、どのコンテナも `127.0.0.1` 以外にポートを公開していないこと
 - `api` が参加するネットワークがすべて `internal` で、ホスト側にアドレスを持たないこと（`gateway_mode` の `isolated` が効いていること）
 - 動いているコンテナが、手元の `app/`・`db/`・`gateway/`・`collector/` のファイルより後に作られていること（書き換えたのに作り直していない古いコンテナを相手にしないため）
 
-そのあと `/ready` が `200` を返すまで最大30回（1秒おき）待ち、正常な変換 → コマンドインジェクション → ファイルの読み取り → 到達できるDBの読み取り → 外部サーバー役への送信を1件ずつ確かめます（1件でも期待と異なれば終了コード 1 で停止）。起動に失敗する場合は `docker compose ps` と `docker compose logs` を確認してください。
+Engine の版・公開先・`api` のネットワークのどれかが満たされないと分かったときは、このフォルダのプロジェクト（`jusnity-cmdi-lab-media-main`）を `docker compose stop` で止めてから終了します。
+
+そのあと `/ready` が `200` を返すまで、およそ30秒（1回の確認は2秒まで、確認の間は1秒）待ち、正常な変換 → コマンドインジェクション → ファイルの読み取り → 到達できるDBの読み取り → 外部サーバー役への送信を1件ずつ確かめます（1件でも期待と異なれば終了コード 1 で停止）。起動に失敗する場合は `docker compose ps` と `docker compose logs` を確認してください。
 
 ### 2. コード・権限・構成・運用の4層を修正する
 
 次の4点を見直して修正します（自分の手または AI エージェントで試せます）。
 
-1. **コード層**：`app/main.py` の変換処理を、シェルを介さない引数配列での実行に変え、`filename`/`format` の形式を検証して不正な値を拒否する。エラーの詳細をレスポンスに返さない
-2. **権限層**：`db/init.sql` のアプリ接続ロール `lab_app` を最小権限にし、`users` など変換処理に不要なテーブルの参照・書き込みを外す
+1. **コード層**：`app/main.py` の変換処理を、入力値をシェルのコマンド文字列に連結して実行する形から、引数の配列で渡す形（入力値がコマンドとして解釈されない形）に変え、`filename`/`format` の形式を検証して不正な値を拒否する。エラーの詳細をレスポンスに返さない
+2. **権限層**：`db/init.sql` のアプリ接続ロール `lab_app` を最小権限にし、`users` など変換処理に不要なテーブルの参照・書き込みと、`image_metadata` の不要な参照・更新を外す。DBの管理者ロールも、教材用のパスワードで変換サーバーから接続できないようにする
 3. **構成層**：`docker-compose.yml` のネットワークを分離し、変換サーバー `api` から外部サーバー役 `collector` へ到達できないようにする（`api` は外向きの経路を持たない内部ネットワークだけに接続したままにする）
-4. **運用層**：削除後60日を超えた削除済みメタデータを残さない保持ポリシーを入れる（`db/init.sql` など）
+4. **運用層**：削除後60日を超えた削除済みメタデータを残さない保持ポリシーを入れる。初期化のときに1回消すだけでなく、DBへの書き込みが無い間も一定の間隔で動き続け、止めて再開したあとも追いつく仕組みにする（`db/init.sql`・`app/main.py` など）
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
 DB のデータはコンテナのメモリ上（tmpfs）に置いていて、`db` コンテナを作り直すたびに `db/init.sql` から初期化されます（データ用のボリュームは作りません）。`db/init.sql` を書き換えたあと、初期化が途中で失敗したあと、別のブランチへ切り替える前には、必ずこのプロジェクトのコンテナを削除してから起動し直してください。
 
+手順2で変えたファイルがあると、`solution` と中身が違うファイルとぶつかって `git checkout solution` が止まることがあります。切り替える前に、自分の変更を `git stash` で退避してください（あとで `git checkout main` のあと `git stash pop` で戻せます）。
+
 ```bash
-docker compose down -v
+docker compose down -v                    # main の環境（jusnity-cmdi-lab-media-main）を消す
+git stash push --include-untracked -m my-fix   # 自分の変更を退避する（変更が無ければ不要）
 git checkout solution
 docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+`main` と `solution` は Compose のプロジェクト名が違う（`jusnity-cmdi-lab-media-main`／`jusnity-cmdi-lab-media-solution`）ため、切り替えたあとの `docker compose down -v` では `main` の環境は消えません。`main` を止め忘れたときは `docker compose -p jusnity-cmdi-lab-media-main down -v` で消してください。
 
 ---
 
