@@ -1,0 +1,81 @@
+name: jusnity-cmdi-lab-media-main
+
+services:
+  # 受付（リバースプロキシ）。ホストへ公開するのはここだけ
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:${LAB_API_PORT:-18100}:80"
+    networks:
+      - frontend
+      - labnet
+    depends_on:
+      - api
+
+  # 変換サーバー
+  api:
+    build:
+      context: ./app
+    volumes:
+      - ./app/main.py:/app/main.py:ro
+      - ./app/convert.sh:/app/convert.sh:ro
+    environment:
+      DATABASE_URL: postgresql://lab_app:lab_only_app_pw@db:5432/lab_meta
+    expose:
+      - "8000"
+    networks:
+      - labnet
+    # 教材の安全のための設定（演習で直す対象ではない）。raw ソケットを使えないようにし、
+    # コマンドを実行されたコンテナを、ほかのネットワークへの中継に使いにくくする
+    cap_drop:
+      - NET_RAW
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: lab_admin_pw
+      POSTGRES_DB: lab_meta
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # データはコンテナのメモリ上に置く。db コンテナを作り直すたびに db/init.sql から初期化され、ボリュームを残さない
+    tmpfs:
+      - /var/lib/postgresql/data
+    networks:
+      - labnet
+    healthcheck:
+      # TCP で確かめる（初期化中の一時サーバーはソケットだけで待ち受けるため、初期化が終わるまで healthy にならない）
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_meta"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # 教材用の「外部サーバー」役のスタブ（実際のインターネット上のサーバーの代わり）。
+  # main では変換サーバー(api)と同じネットワーク labnet にいるため、api から送信できてしまう
+  collector:
+    image: python:3.12-slim
+    command: ["python3", "/srv/collector.py"]
+    volumes:
+      - ./collector/collector.py:/srv/collector.py:ro
+    ports:
+      - "127.0.0.1:${LAB_COLLECTOR_PORT:-18101}:9000"
+    networks:
+      - frontend
+      - labnet
+
+networks:
+  # ホストからの受信用（gateway と collector の確認用ポートだけが使う）
+  frontend:
+  # 演習用の内部ネットワーク。教材の安全のため internal にしてあり、外向きの経路を持たない。
+  # gateway_mode isolated（Docker Engine 28.0.0 以降）で、ホスト側にもこのネットワークのアドレスを持たせない
+  # （コンテナからホスト自身のサービスへ、ホストからコンテナのIPアドレスへ、直接届かないようにする）
+  labnet:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
