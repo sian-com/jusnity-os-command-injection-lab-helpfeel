@@ -52,7 +52,7 @@ TMP_BODY="$(mktemp)"
 # （main の api はリクエスト1つで任意のコマンドを実行できるため、分離が弱い環境では動かさない）
 # 起動前の確認は scripts/preflight.sh で行う。ここでは起動したあとの実際のコンテナとネットワークを見る
 # ---------------------------------------------------------------------------
-echo "=== [P] 事前確認（対象の識別・Docker Engine の版・公開ポート・api の分離・コンテナの鮮度） ==="
+echo "=== [P] 事前確認（対象の識別・Docker Engine の版・公開ポート・マウントとホストとの分離・api の分離・コンテナの鮮度） ==="
 PROJECT="$(docker compose config --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("name") or "")')" \
   || fail "docker compose config を実行できません"
 [ -n "$PROJECT" ] || fail "Compose のプロジェクト名を読み取れません"
@@ -80,14 +80,6 @@ for s in gateway api db collector; do
   WANT="$(printf '%s\n' "$HASHES" | awk -v s="$s" '$1 == s { print $2 }')"
   [ -n "$WANT" ] && [ "$HASH" = "$WANT" ] \
     || fail "サービス ${s} のコンテナが docker-compose.yml の今の設定と違います（設定を変えたあと作り直していません）。docker compose down -v のあと起動し直してください"
-  # bind mount の元が、このフォルダの中のファイルであること
-  for src in $(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$CID"); do
-    SRC_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$src")"
-    case "$SRC_REAL" in
-      "$HERE"/*) ;;
-      *) fail "サービス ${s} がこのフォルダの外のファイル（${src}）をマウントしています" ;;
-    esac
-  done
 done
 echo "TARGET:${PROJECT} working_dir=${HERE} config_hash=match"
 
@@ -129,6 +121,53 @@ for s in gateway api db collector; do
     esac
   done
   echo "PUBLISHED_PORTS:${s} ${BINDS:-none}"
+done
+
+# どのコンテナも、マウントはこのフォルダの中のファイルの読み取り専用 bind だけで（ホストのフォルダ・Docker の
+# ソケット・ボリュームを読み書きさせない）、特権・デバイス・追加の権限・ホストの名前空間を使っていないこと
+for s in gateway api db collector; do
+  CID="$(docker compose ps -q "$s")"
+  [ -n "$CID" ] || fail "サービス ${s} のコンテナが見つかりません"
+  MOUNTS="$(docker inspect -f '{{range .Mounts}}{{.Type}}|{{.RW}}|{{.Source}}{{"\n"}}{{end}}' "$CID")" \
+    || safety_fail "サービス ${s} のマウントを調べられません"
+  while IFS='|' read -r mtype mrw msrc; do
+    [ -n "$mtype" ] || continue
+    [ "$mtype" = "bind" ] || safety_fail "サービス ${s} に ${mtype} のマウント（${msrc}）があります（この教材で使うのは読み取り専用の bind だけです）"
+    [ "$mrw" = "false" ] || safety_fail "サービス ${s} が ${msrc} を書き込み可能でマウントしています"
+    SRC_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$msrc")"
+    case "$SRC_REAL" in
+      "$HERE"/*) ;;
+      *) safety_fail "サービス ${s} がこのフォルダの外のファイル（${msrc}）をマウントしています" ;;
+    esac
+  done <<EOF
+${MOUNTS}
+EOF
+  HC="$(docker inspect -f '{{json .HostConfig}}' "$CID")" || safety_fail "サービス ${s} の設定を調べられません"
+  WHY="$(python3 - "$HC" <<'PY'
+import json, sys
+try:
+    hc = json.loads(sys.argv[1])
+except Exception:
+    print("設定を読めません")
+    sys.exit(1)
+bad = []
+if hc.get("Privileged"):
+    bad.append("Privileged")
+for k in ("Devices", "DeviceCgroupRules", "CapAdd", "VolumesFrom"):
+    if hc.get(k):
+        bad.append(f"{k}={hc.get(k)}")
+for k in ("NetworkMode", "PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode"):
+    v = str(hc.get(k) or "")
+    if v == "host" or v.startswith("container:"):
+        bad.append(f"{k}={v}")
+for o in hc.get("SecurityOpt") or []:
+    if "unconfined" in str(o) or str(o).replace("=", ":") == "label:disable":
+        bad.append(f"SecurityOpt={o}")
+print(", ".join(bad))
+sys.exit(1 if bad else 0)
+PY
+)" || safety_fail "サービス ${s} に、ホストとの分離を弱める設定があります（${WHY}）"
+  echo "MOUNTS_AND_HOSTCONFIG:${s} ok"
 done
 
 # api が参加しているネットワークは、すべて internal で、ホスト側にアドレスを持たないこと

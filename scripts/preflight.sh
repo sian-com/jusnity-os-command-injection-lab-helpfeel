@@ -2,7 +2,7 @@
 # main（脆弱性のある構成）を起動する「前」に、教材の安全のための分離が設定どおりかを確かめる。
 # コンテナは起動しない。1つでも満たさなければ終了コード 1 で止まる（そのときは起動しないこと）。
 #   ./scripts/preflight.sh && docker compose up -d --build
-# 起動したあとの実際のコンテナとネットワークは、reproduce.sh の [P] がもう一度確かめる。
+# 起動したあとの実際のコンテナ（マウント・ネットワークなど）は、reproduce.sh の [P] がもう一度確かめる。
 set -euo pipefail
 
 on_exit() {
@@ -85,13 +85,35 @@ for sname, svc in services.items():
         want = expected_pub.get((sname, p.get("target")))
         if want is not None and pub != want:
             problems.append(f"サービス {sname} の公開ポート（{pub}）が指定（{want}）と違います")
-    for key in ("privileged", "pid", "ipc"):
+    for key in ("privileged", "pid", "ipc", "uts", "userns_mode", "cgroup"):
         if svc.get(key) in (True, "host"):
             problems.append(f"サービス {sname} に {key} の指定があります（ホストとの分離が弱くなります）")
     if svc.get("network_mode"):
         problems.append(f"サービス {sname} に network_mode の指定があります（{svc.get('network_mode')}）")
     if svc.get("cap_add"):
         problems.append(f"サービス {sname} に cap_add の指定があります（{svc.get('cap_add')}）")
+    # ホストの資源をコンテナに渡す指定（デバイス・ほかのコンテナのボリューム・ファイルの受け渡し）は使わない
+    for key in ("devices", "device_cgroup_rules", "volumes_from", "configs", "secrets"):
+        if svc.get(key):
+            problems.append(f"サービス {sname} に {key} の指定があります（ホストやほかのコンテナの資源が渡ります）")
+    for opt in svc.get("security_opt") or []:
+        o = str(opt).replace("=", ":").lower()
+        if "unconfined" in o or o == "label:disable":
+            problems.append(f"サービス {sname} の security_opt に {opt} があります（ホストとの分離が弱くなります）")
+    # マウントは、このフォルダの中のファイルを読み取り専用で渡す bind だけ（ホストのフォルダ・Docker のソケット・
+    # 名前付きボリュームを、任意のコマンドを実行できるコンテナから読み書きさせない）。tmpfs はホストと共有しないので可
+    for v in svc.get("volumes") or []:
+        vtype, src, dst = v.get("type"), str(v.get("source") or ""), v.get("target")
+        print(f"MOUNT:{sname} {vtype} {src or '(なし)'} -> {dst} read_only={v.get('read_only') is True}")
+        if vtype != "bind":
+            problems.append(f"サービス {sname} に {vtype} のマウント（{src or '名前なし'} -> {dst}）があります。"
+                            "この教材で使うのは、このフォルダの中のファイルの読み取り専用 bind だけです")
+            continue
+        real = os.path.realpath(src)
+        if not real.startswith(os.path.realpath(here) + os.sep):
+            problems.append(f"サービス {sname} がこのフォルダの外（{src}）をマウントする設定です")
+        if v.get("read_only") is not True:
+            problems.append(f"サービス {sname} のマウント {src} -> {dst} が読み取り専用（:ro）ではありません")
 
 # api（任意のコマンドを実行できる変換サーバー）は、internal かつ gateway_mode isolated のネットワークにだけ参加する
 nets = cfg.get("networks") or {}
