@@ -20,12 +20,16 @@
 > - **Docker Engine 28.0.0 以降が必要です**。内部ネットワークをホストからも切り離す設定（`gateway_mode` の `isolated`）が Engine 28.0.0 以降でだけ使えるためです。また Docker は、Engine 28.0.0 未満では `127.0.0.1` バインドでも同一 L2 ネットワーク上の他端末から到達できる場合があると案内しています。
 > - 演習が終わったら必ず `docker compose down -v` で後片付けしてください。
 
-## ブランチ構成（演習用）
+## リポジトリの中身（公開 `main`）
 
-| ブランチ | 中身 | 用途 |
-|---|---|---|
-| `main`（現在） | **脆弱性のある構成のみ** | 攻撃の再現と、人またはAIエージェントによる修正練習（解答ファイルなし） |
-| `solution` | **修正済み構成 ＋ 検証スクリプト** | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| 含まれるもの | 用途 |
+|---|---|
+| **脆弱性のある構成**（`app/`・`db/`・`gateway/`・`collector/`・`docker-compose.yml`） | 攻撃の再現と、人またはAIエージェントによる多層修正の練習（解答ファイルなし） |
+| `./scripts/preflight.sh` | 起動前の環境・分離チェック |
+| `./scripts/reproduce.sh` | OSコマンド実行〜DB読み取り〜外部送信を再現します |
+| `./scripts/verify_basic.sh` | **基本仕様チェック**。①正常な画像変換の通過と、②第1層の典型的なコマンド注入拒否だけを外部 HTTP で確かめます（初期状態の `main` では**失敗**します） |
+
+4層すべてを修正する模範解答パッチ（`.patch`）と多層検証スクリプトは、[Jusnity 会員ビューア（GameDay 6事例はTeamプラン限定）](https://jusnity.shian.space/drills/?lab=os-command-injection-lab-helpfeel#member-solutions)で確認できます。
 
 ## 構成図（`main` ブランチ）
 
@@ -111,22 +115,20 @@ Engine の版・公開先・マウントとホストとの分離・`api` のネ�
 3. **構成層**：`docker-compose.yml` のネットワークを分離し、変換サーバー `api` から外部サーバー役 `collector` へ到達できないようにする（`api` は、外向きの経路もホスト側のアドレスも持たない内部ネットワークだけに接続したままにする。`labnet` の `internal: true` と `gateway_mode` の `isolated` を参照）
 4. **運用層**：削除後60日を超えた削除済みメタデータを残さない保持ポリシーを入れる。削除日時の無い削除済みの行（保持期限を判定できない行）を作れないようにする。初期化のときに1回消すだけでなく、DBへの書き込みが無い間も一定の間隔で動き続け、止めて再開したあとも追いつく仕組みにする（`db/init.sql`・`app/main.py` など）
 
-### 3. 停止・ブランチ切り替え・答え合わせ
+### 3. 基本仕様チェックで確かめる・停止する
 
-DB のデータはコンテナのメモリ上（tmpfs）に置いていて、`db` コンテナを作り直すたびに `db/init.sql` から初期化されます（データ用のボリュームは作りません）。`db/init.sql` を書き換えたあと、初期化が途中で失敗したあと、別のブランチへ切り替える前には、必ずこのプロジェクトのコンテナを削除してから起動し直してください。
-
-手順2で変えたファイルがあると、`solution` と中身が違うファイルとぶつかって `git checkout solution` が止まることがあります。切り替える前に、自分の変更を `git stash` で退避してください（あとで `git checkout main` のあと `git stash pop` で戻せます）。
+DB のデータはコンテナのメモリ上（tmpfs）に置いていて、`db` コンテナを作り直すたびに `db/init.sql` から初期化されます（データ用のボリュームは作りません）。`db/init.sql` や `app/main.py` を書き換えたあと、初期化が途中で失敗したあと、再度確認する前には、必ず `./scripts/preflight.sh` を通し、`docker compose down -v` で一度停止してから起動し直して `verify_basic.sh` を実行してください。
 
 ```bash
-docker compose down -v                    # main の環境（jusnity-cmdi-lab-media-main）を消す
-git stash push --include-untracked -m my-fix   # 自分の変更を退避する（変更が無ければ不要）
-git checkout solution
+docker compose down -v
+./scripts/preflight.sh
 docker compose up -d --build
-./scripts/verify_fixed.sh
+./scripts/verify_basic.sh
 docker compose down -v
 ```
 
-`main` と `solution` は Compose のプロジェクト名が違う（`jusnity-cmdi-lab-media-main`／`jusnity-cmdi-lab-media-solution`）ため、切り替えたあとの `docker compose down -v` では `main` の環境は消えません。`main` を止め忘れたときは `docker compose -p jusnity-cmdi-lab-media-main down -v` で消してください。
+- 初期状態の `main` のままではコマンド注入が成立するため `FAIL`（終了コード `1`）になります。
+- `ALL BASIC CHECKS PASSED` が出れば基本仕様と第1層の注入拒否を満たしていますが、権限層・構成層・運用層（60日超過データ自動消去）まで含めた検証や模範解答パッチ（`.patch`）は[Jusnity 会員ビューア（Team プラン限定）](https://jusnity.shian.space/drills/?lab=os-command-injection-lab-helpfeel#member-solutions)で確認できます。
 
 ---
 
